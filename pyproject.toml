@@ -1,0 +1,10 @@
+[project]
+name = "pymail"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "argparse>=1.4.0",
+    "dotenv>=0.9.9",
+]
