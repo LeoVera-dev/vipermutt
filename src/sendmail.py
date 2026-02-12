@@ -1,9 +1,10 @@
 import smtplib
 import ssl
 import os
+import argparse
+from pathlib import Path
 from email.message import EmailMessage
 from dotenv import load_dotenv
-import argparse
 
 
 parser = argparse.ArgumentParser(
@@ -17,9 +18,10 @@ parser.add_argument(
 
 args = parser.parse_args()
 
+dotenv_path = Path(__file__).resolve().parent.parent / '.env'
 
 
-load_dotenv()
+load_dotenv(dotenv_path)
 
 sender_email = os.getenv('EMAIL_ADDRESS')
 app_password = os.getenv('EMAIL_PASSWORD')
