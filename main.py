@@ -24,7 +24,7 @@ load_dotenv()
 sender_email = os.getenv('EMAIL_ADDRESS')
 app_password = os.getenv('EMAIL_PASSWORD')
 
-receiver_email = 'leovera@students.bismarck.k12.il.us'
+receiver_email = os.getenv('SENDER_EMAIL_ADDRESS') 
 subject = "An Email from Python"
 body = f"""
 {args.message}
