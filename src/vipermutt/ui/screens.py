@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from pathlib import Path
 from typing import ClassVar
 
 from rich.text import Text
@@ -13,9 +12,10 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, Static, TextArea
+from textual.widgets import Button, Label, Static
 
-from ..models import Account, Draft, split_addresses
+from ..models import Account, Draft
+from .editor import COMPOSE_TEMPLATE, VimTextArea, draft_from_buffer
 
 
 class ConfirmScreen(ModalScreen[bool]):
@@ -24,7 +24,9 @@ class ConfirmScreen(ModalScreen[bool]):
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("escape", "cancel", "Cancel"),
         Binding("n", "cancel", "No"),
+        Binding("N", "cancel", "No"),
         Binding("y", "confirm", "Yes"),
+        Binding("Y", "confirm", "Yes"),
     ]
 
     CSS = """
@@ -41,6 +43,11 @@ class ConfirmScreen(ModalScreen[bool]):
     }
     #confirm-message {
         width: 1fr;
+        margin-bottom: 1;
+    }
+    #confirm-hint {
+        color: $text-muted;
+        height: 1;
         margin-bottom: 1;
     }
     #confirm-buttons {
@@ -60,12 +67,14 @@ class ConfirmScreen(ModalScreen[bool]):
     def compose(self) -> ComposeResult:
         with Vertical(id="confirm-dialog"):
             yield Static(Text(self.message), id="confirm-message")
+            yield Static("y/Enter confirm  ·  n/Esc cancel", id="confirm-hint")
             with Horizontal(id="confirm-buttons"):
                 yield Button("Cancel", id="confirm-no")
                 yield Button(self.confirm_label, variant="error", id="confirm-yes")
 
     def on_mount(self) -> None:
-        self.query_one("#confirm-no", Button).focus()
+        # Keep the whole dialog keyboard-first: Enter confirms, Esc cancels.
+        self.query_one("#confirm-yes", Button).focus()
 
     def action_cancel(self) -> None:
         self.dismiss(False)
@@ -83,11 +92,15 @@ class ConfirmScreen(ModalScreen[bool]):
 
 
 class ComposeScreen(ModalScreen[bool]):
-    """Compose a new message."""
+    """Compose a message in a single vim-editable text buffer.
+
+    Header lines (To, Cc, Bcc, Subject, Attachments) live above a blank line;
+    everything after the blank line is the message body.
+    """
 
     BINDINGS: ClassVar[list[Binding]] = [
-        Binding("escape", "cancel", "Cancel"),
         Binding("ctrl+s", "send", "Send"),
+        Binding("ctrl+g", "cancel", "Cancel"),
     ]
 
     CSS = """
@@ -103,24 +116,31 @@ class ComposeScreen(ModalScreen[bool]):
         border: thick $accent;
         background: $surface;
     }
-    #compose-title {
+    #compose-title-row {
         height: 1;
-        text-style: bold;
         margin-bottom: 1;
     }
-    .field-label {
-        height: 1;
-        color: $text-muted;
-        margin-top: 1;
+    #compose-title {
+        width: 1fr;
+        text-style: bold;
+    }
+    #compose-mode {
+        width: auto;
+        color: $accent;
+        text-style: bold;
+    }
+    #compose-buffer {
+        height: 1fr;
+        border: round $panel;
     }
     #compose-error {
         color: $error;
         height: auto;
         margin-top: 1;
     }
-    #compose-body {
-        height: 1fr;
-        border: round $panel;
+    #compose-hint {
+        color: $text-muted;
+        height: 1;
     }
     #compose-buttons {
         height: auto;
@@ -139,41 +159,38 @@ class ComposeScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="compose-dialog"):
-            yield Label("New message", id="compose-title")
-            yield Label("To", classes="field-label")
-            yield Input(placeholder="ada@example.com, bob@example.com", id="compose-to")
-            yield Label("Cc", classes="field-label")
-            yield Input(placeholder="optional", id="compose-cc")
-            yield Label("Bcc", classes="field-label")
-            yield Input(placeholder="optional", id="compose-bcc")
-            yield Label("Subject", classes="field-label")
-            yield Input(placeholder="Subject", id="compose-subject")
-            yield Label("Attachments", classes="field-label")
-            yield Input(placeholder="optional, comma separated paths", id="compose-attachments")
-            yield Label("Message", classes="field-label")
-            yield TextArea(id="compose-body")
+            with Horizontal(id="compose-title-row"):
+                yield Label("New message", id="compose-title")
+                yield Static("[INSERT]", id="compose-mode")
+            yield VimTextArea(
+                COMPOSE_TEMPLATE,
+                id="compose-buffer",
+                on_mode_change=self._mode_changed,
+                on_escape=self.action_cancel,
+            )
             yield Static("", id="compose-error")
+            yield Static(
+                "Esc normal · i insert · gg/G top/bottom · dd/dw delete · "
+                "yy/p yank/paste · Ctrl-S send · Ctrl-G cancel",
+                id="compose-hint",
+            )
             with Horizontal(id="compose-buttons"):
                 yield Button("Cancel", id="compose-cancel")
                 yield Button("Send", variant="primary", id="compose-send")
 
     def on_mount(self) -> None:
-        self.query_one("#compose-to", Input).focus()
+        editor = self.query_one("#compose-buffer", VimTextArea)
+        editor.move_cursor(editor.document.end)
+        editor.focus()
+
+    def _mode_changed(self, insert: bool) -> None:
+        self.query_one("#compose-mode", Static).update(
+            "[INSERT]" if insert else "[NORMAL]"
+        )
 
     def _draft(self) -> Draft:
-        attachments = [
-            Path(part.strip())
-            for part in self.query_one("#compose-attachments", Input).value.split(",")
-            if part.strip()
-        ]
-        return Draft(
-            to=split_addresses(self.query_one("#compose-to", Input).value),
-            cc=split_addresses(self.query_one("#compose-cc", Input).value),
-            bcc=split_addresses(self.query_one("#compose-bcc", Input).value),
-            subject=self.query_one("#compose-subject", Input).value,
-            body=self.query_one("#compose-body", TextArea).text,
-            attachments=attachments,
-        )
+        editor = self.query_one("#compose-buffer", VimTextArea)
+        return draft_from_buffer(editor.text)
 
     def _show_error(self, message: str) -> None:
         self.query_one("#compose-error", Static).update(Text(message))

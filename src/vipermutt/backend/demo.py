@@ -144,11 +144,11 @@ class DemoStore:
         )
         message(
             "INBOX",
-            "Maya Chen",
-            "maya@example.com",
+            "Lindze Parker",
+            "Lindze@example.com",
             "Re: weekend plans",
             "Saturday works for me. There is a new ramen place near the park - "
-            "want to meet there around seven?\n\nMaya",
+            "want to meet there around seven?\n\nLindze",
             days=1.2,
             unread=True,
         )
@@ -263,7 +263,37 @@ class DemoImapClient:
     def list_messages(self, mailbox: str = "INBOX", limit: int = 100) -> list[MessageSummary]:
         self.mailbox = mailbox
         messages = self.store.folders.get(mailbox, [])
-        return [item.summary for item in messages[:limit]]
+        return [
+            replace(item.summary, mailbox=mailbox)
+            for item in messages[:limit]
+        ]
+
+    def search(
+        self,
+        query: str,
+        mailboxes: list[str] | None = None,
+        limit_per_folder: int = 100,
+    ) -> list[MessageSummary]:
+        needle = query.strip().casefold()
+        if not needle:
+            return []
+
+        results: list[MessageSummary] = []
+        for mailbox in mailboxes or list(self.store.folders):
+            matches: list[MessageSummary] = []
+            for item in self.store.folders.get(mailbox, []):
+                haystacks = (
+                    item.summary.subject,
+                    item.summary.sender,
+                    item.summary.sender_email,
+                    item.message.text,
+                )
+                if any(needle in value.casefold() for value in haystacks):
+                    matches.append(replace(item.summary, mailbox=mailbox))
+            if limit_per_folder > 0:
+                matches = matches[:limit_per_folder]
+            results.extend(matches)
+        return results
 
     def _find(self, mailbox: str, uid: str) -> tuple[int, _DemoMessage]:
         for index, item in enumerate(self.store.folders.get(mailbox, [])):

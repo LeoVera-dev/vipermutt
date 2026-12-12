@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import ClassVar, Protocol
 
 from rich.text import Text
-from textual import on
+from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -29,22 +29,55 @@ from .screens import ComposeScreen, ConfirmScreen
 HELP_TEXT = """\
 ViperMutt - a vim-flavoured terminal mail client
 
-Keys
-  j / k           move between messages
+Moving around
+  j / k           down / up
   g / G           first / last message
-  o               open the selected message
-  Enter           open the selected message (or folder)
-  c               compose a new message
-  r               refresh the current folder
-  d               delete the selected message
-  :               focus the command line
+  Ctrl-d / Ctrl-u half page down / up
+  Ctrl-f / Ctrl-b page down / up
+  Ctrl-e / Ctrl-y scroll one line down / up
+  Ctrl-w h        focus folders
+  Ctrl-w j        focus reader
+  Ctrl-w k/l/i    focus message list (inbox)
+  Ctrl-w w        cycle panes
+  Tab / Shift-Tab cycle panes
   Esc             return to the message list
+  :               focus the command line
+
+Reading mail
+  o or Enter      open the selected message
+  c               compose a new message
+  r               refresh folders and messages
+  d               delete (y or Enter confirms)
   q               quit
+
+Searching all mail
+  /text           search subject, headers and bodies in every folder
+  :grep text      same thing (also :search text)
+  n / N           next / previous search result
+
+Compose buffer
+  Esc             leave insert mode (press Esc again to cancel)
+  i / a / I / A   insert here / after / line start / line end
+  o / O           open a new line below / above
+  h j k l         move left / down / up / right
+  w / b / e       word forward / backward / end
+  0 / ^ / $       line start / first text / line end
+  gg / G          top / bottom
+  x / X           delete character right / left
+  dd / dw         delete line / word
+  D / C           delete to line end / and insert
+  s               delete character and insert
+  yy / p / P      yank line / paste below / above
+  u / Ctrl-r      undo / redo
+  ~               toggle case
+  Ctrl-S          send
+  Ctrl-G          cancel
 
 Commands
   :compose                 new message
   :folder <name>           switch folder
   :folders                 list folders and unread counts
+  :grep <text>             search all folders
   :open <n>                open the nth message
   :delete                  delete the selected message
   :move <folder>           move the selected message
@@ -68,6 +101,12 @@ class MailReader(Protocol):
     def list_mailboxes(self) -> list[str]: ...
     def status(self, mailbox: str) -> tuple[int, int]: ...
     def list_messages(self, mailbox: str = "INBOX", limit: int = 100) -> list[MessageSummary]: ...
+    def search(
+        self,
+        query: str,
+        mailboxes: list[str] | None = None,
+        limit_per_folder: int = 100,
+    ) -> list[MessageSummary]: ...
     def fetch_message(self, mailbox: str, uid: str, mark_seen: bool = True) -> ParsedMessage: ...
     def mark_read(self, mailbox: str, uid: str, read: bool = True) -> None: ...
     def delete(self, mailbox: str, uid: str) -> None: ...
@@ -106,6 +145,16 @@ def _full_date(value: datetime | None) -> str:
     return local.strftime("%a, %d %b %Y at %H:%M")
 
 
+def _date_sort_key(value: datetime | None) -> float:
+    """A comparison-safe key for messages that may have no date."""
+    if value is None:
+        return float("-inf")
+    try:
+        return value.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return float("-inf")
+
+
 class ViperMuttApp(App[None]):
     """The main mail screen."""
 
@@ -140,6 +189,9 @@ class ViperMuttApp(App[None]):
         height: 1fr;
         background: transparent;
     }
+    #folders:focus {
+        background: $boost;
+    }
     #content {
         width: 1fr;
     }
@@ -147,10 +199,16 @@ class ViperMuttApp(App[None]):
         height: 45%;
         border: round $panel;
     }
+    #messages:focus {
+        border: round $accent;
+    }
     #reader {
         height: 1fr;
         border: round $panel;
         padding: 0 1;
+    }
+    #reader:focus {
+        border: round $accent;
     }
     #reader-content {
         width: 1fr;
@@ -167,10 +225,22 @@ class ViperMuttApp(App[None]):
         Binding("r", "refresh", "Refresh"),
         Binding("d", "delete", "Delete"),
         Binding("o", "open_selected", "Open"),
+        Binding("/", "search", "Search"),
+        Binding("n", "search_next", "Next match", show=False),
+        Binding("N", "search_previous", "Previous match", show=False),
         Binding("j", "cursor_down", "Down", show=False),
         Binding("k", "cursor_up", "Up", show=False),
         Binding("g", "cursor_top", "Top", show=False),
         Binding("G", "cursor_bottom", "Bottom", show=False),
+        Binding("ctrl+d", "page_down", "Page down", show=False),
+        Binding("ctrl+u", "page_up", "Page up", show=False),
+        Binding("ctrl+f", "page_down", "Page down", show=False),
+        Binding("ctrl+b", "page_up", "Page up", show=False),
+        Binding("ctrl+e", "line_down", "Line down", show=False),
+        Binding("ctrl+y", "line_up", "Line up", show=False),
+        Binding("ctrl+w", "window_prefix", "Panes", show=True),
+        Binding("tab", "focus_next_pane", "Next pane", show=False),
+        Binding("shift+tab", "focus_previous_pane", "Previous pane", show=False),
         Binding(":", "command", "Command"),
         Binding("colon", "command", "Command", show=False),
         Binding("escape", "focus_messages", "Messages", show=False),
@@ -191,6 +261,12 @@ class ViperMuttApp(App[None]):
         self.messages: list[MessageSummary] = []
         self.current_folder = "INBOX"
         self.current_message: ParsedMessage | None = None
+        self.view = "folder"
+        self.search_query = ""
+        self._window_pending = False
+        self._search_prompt = False
+        self._request_id = 0
+        self._panes = ("folders", "messages", "reader")
 
     # ------------------------------------------------------------------
     # layout
@@ -288,14 +364,25 @@ class ViperMuttApp(App[None]):
     async def _load_folder(self, folder: str) -> None:
         if self.reader is None:
             return
+        self._request_id += 1
+        request_id = self._request_id
         self.current_folder = folder
+        self.view = "folder"
         self._set_status(f"{self.account.email}  │  loading {self._display_folder(folder)}…")
 
         try:
             summaries = await asyncio.to_thread(self.reader.list_messages, folder, 200)
         except Exception as exc:  # noqa: BLE001
-            self._set_status(f"{self.account.email}  │  {self._display_folder(folder)}")
-            self.notify(str(exc), title="Could not load folder", severity="error")
+            if request_id == self._request_id:
+                self._set_status(
+                    f"{self.account.email}  │  {self._display_folder(folder)}"
+                )
+                self.notify(str(exc), title="Could not load folder", severity="error")
+            return
+
+        # A fast second folder switch can finish before the first one; only the
+        # newest request is allowed to replace the table.
+        if request_id != self._request_id:
             return
 
         self.messages = summaries
@@ -324,16 +411,26 @@ class ViperMuttApp(App[None]):
         table.add_column("Date", key="date", width=10)
         table.add_column("From", key="from", width=22)
         table.add_column("Subject", key="subject")
+        if self.view == "search":
+            table.add_column("Folder", key="folder", width=14)
 
         for message in self.messages:
             marker = Text("●", style="bold cyan") if message.unread else Text(" ")
             date = Text(_date_label(message.date), style="dim")
             sender = Text(message.sender, style="bold" if message.unread else "")
             subject = Text(message.subject, style="bold" if message.unread else "")
-            table.add_row(marker, date, sender, subject, key=message.uid)
+            row = [marker, date, sender, subject]
+            if self.view == "search":
+                folder = message.mailbox or self.current_folder
+                row.append(Text(self._display_folder(folder), style="dim"))
+            table.add_row(*row, key=self._row_key(message))
 
         if self.messages:
             table.move_cursor(row=min(previous_row, len(self.messages) - 1))
+
+    def _row_key(self, message: MessageSummary) -> str:
+        """A row key that is unique across search results from many folders."""
+        return f"{message.mailbox or self.current_folder}\0{message.uid}"
 
     # ------------------------------------------------------------------
     # rendering helpers
@@ -412,13 +509,97 @@ class ViperMuttApp(App[None]):
     # ------------------------------------------------------------------
     # actions
 
+    def _message_mailbox(self, message: MessageSummary) -> str:
+        """The folder a summary came from (search results span folders)."""
+        return message.mailbox or self.current_folder
+
+    def _focused_pane(self) -> str:
+        node = self.focused
+        while node is not None:
+            node_id = getattr(node, "id", None)
+            if node_id in self._panes:
+                return node_id
+            node = getattr(node, "parent", None)
+        return "messages"
+
+    def _focus_pane(self, pane: str) -> None:
+        self.query_one(f"#{pane}").focus()
+        self._update_status()
+
+    def action_focus_folders(self) -> None:
+        self._focus_pane("folders")
+
+    def action_focus_messages(self) -> None:
+        self._focus_pane("messages")
+
+    def action_focus_reader(self) -> None:
+        self._focus_pane("reader")
+
+    def _cycle_pane(self, delta: int) -> None:
+        pane = self._focused_pane()
+        index = (self._panes.index(pane) + delta) % len(self._panes)
+        self._focus_pane(self._panes[index])
+
+    def action_focus_next_pane(self) -> None:
+        self._cycle_pane(1)
+
+    def action_focus_previous_pane(self) -> None:
+        self._cycle_pane(-1)
+
+    def action_window_prefix(self) -> None:
+        self._window_pending = True
+        self._set_status(
+            "Ctrl-W: h folders  ·  j reader  ·  k/l/i messages  ·  w cycle"
+        )
+
+    async def on_key(self, event: events.Key) -> None:
+        # Ctrl-W is a prefix. Handle the next key before App's binding layer
+        # so that ``j``/``k`` mean "pane" rather than "move selection".
+        if not self._window_pending:
+            return
+
+        event.stop()
+        event.prevent_default()
+        self._window_pending = False
+        key = event.key
+        if key == "h":
+            self._focus_pane("folders")
+        elif key == "j":
+            self._focus_pane("reader")
+        elif key in {"k", "l", "i"}:
+            self._focus_pane("messages")
+        elif key == "w":
+            self._cycle_pane(1)
+        elif key == "q":
+            self.exit()
+            return
+        self._update_status()
+
     def action_command(self) -> None:
         command = self.query_one("#command", Input)
+        self._reset_command_prompt()
         command.focus()
         command.cursor_position = len(command.value)
 
-    def action_focus_messages(self) -> None:
-        self.query_one("#messages", DataTable).focus()
+    def action_escape(self) -> None:
+        command = self.query_one("#command", Input)
+        if self.focused is command:
+            command.value = ""
+            self._reset_command_prompt()
+        self._focus_pane("messages")
+
+    def _reset_command_prompt(self) -> None:
+        self._search_prompt = False
+        self.query_one("#command", Input).placeholder = ":command  (try :help)"
+
+    def action_search(self) -> None:
+        command = self.query_one("#command", Input)
+        self._search_prompt = True
+        command.placeholder = "Search every folder for text"
+        command.value = ""
+        command.focus()
+        command.cursor_position = 0
+        self._set_status("Search all mail: type text, then Enter (Esc cancels)")
 
     def _move_cursor(self, delta: int) -> None:
         table = self.query_one("#messages", DataTable)
@@ -429,29 +610,118 @@ class ViperMuttApp(App[None]):
         table.move_cursor(row=row)
 
     def action_cursor_down(self) -> None:
-        self._move_cursor(1)
+        pane = self._focused_pane()
+        if pane == "folders":
+            self.query_one("#folders", ListView).action_cursor_down()
+        elif pane == "reader":
+            self.query_one("#reader", VerticalScroll).scroll_down(animate=False)
+        else:
+            self._move_cursor(1)
 
     def action_cursor_up(self) -> None:
-        self._move_cursor(-1)
+        pane = self._focused_pane()
+        if pane == "folders":
+            self.query_one("#folders", ListView).action_cursor_up()
+        elif pane == "reader":
+            self.query_one("#reader", VerticalScroll).scroll_up(animate=False)
+        else:
+            self._move_cursor(-1)
 
     def action_cursor_top(self) -> None:
-        table = self.query_one("#messages", DataTable)
-        table.focus()
-        if table.row_count:
-            table.move_cursor(row=0)
+        pane = self._focused_pane()
+        if pane == "folders":
+            folders = self.query_one("#folders", ListView)
+            if self.folders:
+                folders.index = 0
+        elif pane == "reader":
+            self.query_one("#reader", VerticalScroll).scroll_home(animate=False)
+        else:
+            table = self.query_one("#messages", DataTable)
+            table.focus()
+            if table.row_count:
+                table.move_cursor(row=0)
 
     def action_cursor_bottom(self) -> None:
+        pane = self._focused_pane()
+        if pane == "folders":
+            folders = self.query_one("#folders", ListView)
+            if self.folders:
+                folders.index = len(self.folders) - 1
+        elif pane == "reader":
+            self.query_one("#reader", VerticalScroll).scroll_end(animate=False)
+        else:
+            table = self.query_one("#messages", DataTable)
+            table.focus()
+            if table.row_count:
+                table.move_cursor(row=table.row_count - 1)
+
+    def action_page_down(self) -> None:
+        pane = self._focused_pane()
+        if pane == "folders":
+            self.query_one("#folders", ListView).action_page_down()
+        elif pane == "reader":
+            self.query_one("#reader", VerticalScroll).scroll_page_down(animate=False)
+        else:
+            table = self.query_one("#messages", DataTable)
+            table.focus()
+            table.action_page_down()
+
+    def action_page_up(self) -> None:
+        pane = self._focused_pane()
+        if pane == "folders":
+            self.query_one("#folders", ListView).action_page_up()
+        elif pane == "reader":
+            self.query_one("#reader", VerticalScroll).scroll_page_up(animate=False)
+        else:
+            table = self.query_one("#messages", DataTable)
+            table.focus()
+            table.action_page_up()
+
+    def action_line_down(self) -> None:
+        self.action_cursor_down()
+
+    def action_line_up(self) -> None:
+        self.action_cursor_up()
+
+    def action_search_next(self) -> None:
+        self._jump_search(1)
+
+    def action_search_previous(self) -> None:
+        self._jump_search(-1)
+
+    def _jump_search(self, delta: int) -> None:
+        if self.view != "search" or not self.messages:
+            self.notify(
+                "No active search. Use /text or :grep text.",
+                severity="warning",
+            )
+            return
         table = self.query_one("#messages", DataTable)
         table.focus()
-        if table.row_count:
-            table.move_cursor(row=table.row_count - 1)
+        row = (table.cursor_row + delta) % len(self.messages)
+        table.move_cursor(row=row)
+        self._update_status()
 
     def action_open_selected(self) -> None:
+        if self._focused_pane() == "folders":
+            folders = self.query_one("#folders", ListView)
+            if self.folders and folders.index is not None:
+                self.run_worker(
+                    self._load_folder(self.folders[folders.index]),
+                    group="folder",
+                    exclusive=True,
+                )
+            return
+
         message = self._selected_summary()
         if message is None:
             self.notify("No message selected.", severity="warning")
             return
-        self.run_worker(self._open_message(message.uid), group="mail", exclusive=True)
+        self.run_worker(
+            self._open_message(message.uid, self._message_mailbox(message)),
+            group="mail",
+            exclusive=True,
+        )
 
     def action_compose(self) -> None:
         self.push_screen(
@@ -479,17 +749,75 @@ class ViperMuttApp(App[None]):
         await self._refresh_folders()
         await self._load_folder(self.current_folder)
 
-    async def _open_message(self, uid: str) -> None:
+    async def _run_search(self, query: str) -> None:
+        query = query.strip()
+        if not query:
+            self.notify("Search text is empty.", severity="warning")
+            return
+        if self.reader is None:
+            self.notify("No mail reader configured.", severity="error")
+            return
+
+        self._request_id += 1
+        request_id = self._request_id
+        self.search_query = query
+        self._set_status(
+            f"{self.account.email}  │  searching all mail for {query!r}…"
+        )
+        try:
+            results = await asyncio.to_thread(self.reader.search, query)
+        except Exception as exc:  # noqa: BLE001
+            if request_id == self._request_id:
+                self._update_status()
+                self.notify(str(exc), title="Search failed", severity="error")
+            return
+
+        if request_id != self._request_id:
+            return
+
+        # Different folders can contain the same UID; de-duplicate the exact
+        # copies that servers sometimes expose through multiple labels.
+        unique: dict[tuple[str, str], MessageSummary] = {}
+        for summary in results:
+            unique[(self._message_mailbox(summary), summary.uid)] = summary
+        matches = sorted(
+            unique.values(),
+            key=lambda item: _date_sort_key(item.date),
+            reverse=True,
+        )
+
+        self.view = "search"
+        self.current_message = None
+        self.messages = matches
+        self._populate_messages()
+
+        if matches:
+            self.query_one("#messages", DataTable).focus()
+            self._show_text(
+                f"{len(matches)} match{'es' if len(matches) != 1 else ''} "
+                f"for {query!r}\n\n"
+                "Use j/k, Ctrl-d/Ctrl-u or n/N to move through the results, "
+                "then o or Enter to open one."
+            )
+        else:
+            self._show_text(
+                f"No messages matched {query!r}.\n\n"
+                "Search covers subjects, senders, headers and message bodies."
+            )
+        self._update_status()
+
+    async def _open_message(self, uid: str, mailbox: str | None = None) -> None:
         if self.reader is None:
             return
+        mailbox = mailbox or self.current_folder
         self._set_status(
-            f"{self.account.email}  │  {self._display_folder(self.current_folder)}"
+            f"{self.account.email}  │  {self._display_folder(mailbox)}"
             "  │  opening message…"
         )
         try:
             message = await asyncio.to_thread(
                 self.reader.fetch_message,
-                self.current_folder,
+                mailbox,
                 uid,
                 True,
             )
@@ -500,7 +828,8 @@ class ViperMuttApp(App[None]):
 
         self.current_message = message
         self._show_message(message)
-        await self._mark_seen_locally(uid)
+        await self._mark_seen_locally(uid, mailbox)
+        self._focus_pane("reader")
 
     def _adjust_folder_status(
         self,
@@ -517,32 +846,49 @@ class ViperMuttApp(App[None]):
 
     def _update_status(self) -> None:
         """Show the current folder's message and unread counts."""
+        if self.view == "search":
+            count = len(self.messages)
+            match_word = "match" if count == 1 else "matches"
+            self._set_status(
+                f"{self.account.email}  │  search {self.search_query!r}"
+                f"  │  {count} {match_word} across all folders"
+                f"  │  [{self._focused_pane()}]"
+            )
+            return
+
         unread = sum(message.unread for message in self.messages)
         suffix = f"  │  {unread} unread" if unread else ""
         message_word = "message" if len(self.messages) == 1 else "messages"
         self._set_status(
             f"{self.account.email}  │  {self._display_folder(self.current_folder)}"
             f"  │  {len(self.messages)} {message_word}{suffix}"
+            f"  │  [{self._focused_pane()}]"
         )
 
-    async def _mark_seen_locally(self, uid: str) -> None:
+    async def _mark_seen_locally(self, uid: str, mailbox: str) -> None:
         table = self.query_one("#messages", DataTable)
         changed = False
         for index, message in enumerate(self.messages):
-            if message.uid == uid and message.unread:
+            if message.uid == uid and self._message_mailbox(message) == mailbox:
+                if not message.unread:
+                    break
                 self.messages[index] = replace(
                     message,
                     flags=message.flags | {"\\Seen"},
                 )
                 try:
-                    table.update_cell(uid, "unread", Text(" "))
+                    table.update_cell(
+                        self._row_key(message),
+                        "unread",
+                        Text(" "),
+                    )
                 except Exception:
                     self.log.debug("Could not update unread marker", exc_info=True)
                 changed = True
                 break
 
         if changed:
-            self._adjust_folder_status(self.current_folder, unread_delta=-1)
+            self._adjust_folder_status(mailbox, unread_delta=-1)
             await self._populate_folders()
 
         self._update_status()
@@ -554,22 +900,30 @@ class ViperMuttApp(App[None]):
 
     async def _delete_message(self, message: MessageSummary) -> None:
         assert self.reader is not None
+        mailbox = self._message_mailbox(message)
         try:
             await asyncio.to_thread(
                 self.reader.delete,
-                self.current_folder,
+                mailbox,
                 message.uid,
             )
         except Exception as exc:  # noqa: BLE001
             self.notify(str(exc), title="Could not delete message", severity="error")
             return
 
-        self.messages = [item for item in self.messages if item.uid != message.uid]
+        self.messages = [
+            item
+            for item in self.messages
+            if not (
+                item.uid == message.uid
+                and self._message_mailbox(item) == mailbox
+            )
+        ]
         if self.current_message and self.current_message.uid == message.uid:
             self.current_message = None
         self._populate_messages()
         self._adjust_folder_status(
-            self.current_folder,
+            mailbox,
             message_delta=-1,
             unread_delta=-1 if message.unread else 0,
         )
@@ -584,10 +938,11 @@ class ViperMuttApp(App[None]):
             self.notify("No message selected.", severity="warning")
             return
 
+        mailbox = self._message_mailbox(message)
         try:
             await asyncio.to_thread(
                 self.reader.mark_read,
-                self.current_folder,
+                mailbox,
                 message.uid,
                 read,
             )
@@ -596,7 +951,7 @@ class ViperMuttApp(App[None]):
             return
 
         for index, item in enumerate(self.messages):
-            if item.uid != message.uid:
+            if item.uid != message.uid or self._message_mailbox(item) != mailbox:
                 continue
             flags = set(item.flags)
             if read:
@@ -607,15 +962,15 @@ class ViperMuttApp(App[None]):
             table = self.query_one("#messages", DataTable)
             marker = Text(" ") if read else Text("●", style="bold cyan")
             try:
-                table.update_cell(message.uid, "unread", marker)
+                table.update_cell(self._row_key(item), "unread", marker)
             except Exception:
                 self.log.debug("Could not update unread marker", exc_info=True)
             break
 
         if read and message.unread:
-            self._adjust_folder_status(self.current_folder, unread_delta=-1)
+            self._adjust_folder_status(mailbox, unread_delta=-1)
         elif not read and not message.unread:
-            self._adjust_folder_status(self.current_folder, unread_delta=1)
+            self._adjust_folder_status(mailbox, unread_delta=1)
         await self._populate_folders()
         self._update_status()
         self.notify("Marked read." if read else "Marked unread.")
@@ -625,14 +980,15 @@ class ViperMuttApp(App[None]):
         if message is None or self.reader is None:
             self.notify("No message selected.", severity="warning")
             return
-        if destination == self.current_folder:
+        mailbox = self._message_mailbox(message)
+        if destination == mailbox:
             self.notify("Message is already in that folder.", severity="warning")
             return
 
         try:
             await asyncio.to_thread(
                 self.reader.move,
-                self.current_folder,
+                mailbox,
                 message.uid,
                 destination,
             )
@@ -640,12 +996,19 @@ class ViperMuttApp(App[None]):
             self.notify(str(exc), title="Could not move message", severity="error")
             return
 
-        self.messages = [item for item in self.messages if item.uid != message.uid]
+        self.messages = [
+            item
+            for item in self.messages
+            if not (
+                item.uid == message.uid
+                and self._message_mailbox(item) == mailbox
+            )
+        ]
         if self.current_message and self.current_message.uid == message.uid:
             self.current_message = None
         self._populate_messages()
         self._adjust_folder_status(
-            self.current_folder,
+            mailbox,
             message_delta=-1,
             unread_delta=-1 if message.unread else 0,
         )
@@ -699,16 +1062,25 @@ class ViperMuttApp(App[None]):
     @on(Input.Submitted, "#command")
     async def _command_submitted(self, event: Input.Submitted) -> None:
         command = event.value.strip()
+        search_prompt = self._search_prompt
         event.input.value = ""
+        self._reset_command_prompt()
         self.query_one("#messages", DataTable).focus()
+        if search_prompt:
+            if command:
+                await self._run_search(command)
+            return
         if command:
             await self._run_command(command)
 
     @on(DataTable.RowSelected)
     def _row_selected(self, event: DataTable.RowSelected) -> None:
         event.stop()
+        message = self._selected_summary()
+        if message is None:
+            return
         self.run_worker(
-            self._open_message(str(event.row_key.value)),
+            self._open_message(message.uid, self._message_mailbox(message)),
             group="mail",
             exclusive=True,
         )
@@ -731,6 +1103,9 @@ class ViperMuttApp(App[None]):
             command = command[1:].strip()
         if not command:
             return
+        if command.startswith("/"):
+            await self._run_search(command[1:])
+            return
 
         name, _, argument = command.partition(" ")
         name = name.lower()
@@ -740,6 +1115,15 @@ class ViperMuttApp(App[None]):
             self.exit()
         elif name in {"h", "help", "keys"}:
             self._show_text(HELP_TEXT)
+        elif name in {"grep", "search", "find"}:
+            if not argument:
+                self.notify("Usage: :grep <text>", severity="warning")
+                return
+            await self._run_search(argument)
+        elif name in {"n", "next"}:
+            self.action_search_next()
+        elif name in {"prev", "previous"}:
+            self.action_search_previous()
         elif name in {"c", "compose", "new", "send"}:
             self.action_compose()
         elif name in {"r", "refresh", "reload"}:
@@ -766,8 +1150,12 @@ class ViperMuttApp(App[None]):
                 if not 0 <= index < len(self.messages):
                     self.notify("No message with that number.", severity="warning")
                     return
+                selected = self.messages[index]
                 self.query_one("#messages", DataTable).move_cursor(row=index)
-                await self._open_message(self.messages[index].uid)
+                await self._open_message(
+                    selected.uid,
+                    self._message_mailbox(selected),
+                )
             else:
                 self.action_open_selected()
         elif name in {"d", "delete"}:

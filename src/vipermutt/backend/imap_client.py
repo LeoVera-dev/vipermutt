@@ -5,6 +5,7 @@ from __future__ import annotations
 import imaplib
 import re
 import ssl
+from dataclasses import replace
 from types import TracebackType
 from typing import Self
 
@@ -194,6 +195,14 @@ class ImapClient:
             uids = uids[-limit:]
         uids.reverse()
 
+        return self._fetch_summaries(connection, mailbox, uids)
+
+    def _fetch_summaries(
+        self,
+        connection: imaplib.IMAP4,
+        mailbox: str,
+        uids: list[str],
+    ) -> list[MessageSummary]:
         summaries: list[MessageSummary] = []
         for start in range(0, len(uids), 25):
             chunk = uids[start : start + 25]
@@ -204,9 +213,83 @@ class ImapClient:
                 raise ImapError(f"Could not fetch messages from {mailbox!r}: {exc}") from exc
             self._ok(typ, fetch_data, f"Fetching {mailbox!r}")
             for meta, raw in _iter_fetch(fetch_data):
-                summaries.append(summary_from_fetch(meta, raw))
-
+                summary = summary_from_fetch(meta, raw)
+                summaries.append(replace(summary, mailbox=mailbox))
         return summaries
+
+    def search(
+        self,
+        query: str,
+        mailboxes: list[str] | None = None,
+        limit_per_folder: int = 100,
+    ) -> list[MessageSummary]:
+        """Search every mailbox for *query*, newest matches first.
+
+        This uses the server's ``TEXT`` search, which covers headers and message
+        bodies. Some servers implement it more slowly than others, so the result
+        count is capped per folder and duplicate copies across labels are skipped.
+        """
+        query = query.strip()
+        if not query:
+            return []
+
+        connection = self._connection()
+        folders = list(mailboxes) if mailboxes is not None else self.list_mailboxes()
+        results: list[MessageSummary] = []
+        seen: set[tuple[object, ...]] = set()
+
+        for mailbox in folders:
+            try:
+                self.select(mailbox, readonly=True)
+                typ, data = self._search_uids(connection, query)
+                if typ != "OK":
+                    continue
+                uids = [
+                    uid.decode("ascii", "replace")
+                    for uid in (data[0] or b"").split()
+                ]
+                if not uids:
+                    continue
+                if limit_per_folder > 0:
+                    uids = uids[-limit_per_folder:]
+                uids.reverse()
+                summaries = self._fetch_summaries(connection, mailbox, uids)
+            except (ImapError, OSError, imaplib.IMAP4.error, UnicodeError):
+                # One awkward folder should not abort a search across the rest.
+                continue
+
+            for summary in summaries:
+                key = (
+                    summary.sender_email,
+                    summary.subject,
+                    summary.date,
+                    summary.size,
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                results.append(summary)
+
+        return results
+
+    def _search_uids(
+        self,
+        connection: imaplib.IMAP4,
+        query: str,
+    ) -> tuple[str, list[bytes | None]]:
+        try:
+            if query.isascii():
+                return connection.uid("search", None, "TEXT", _quote(query))
+            return connection.uid(
+                "search",
+                "CHARSET",
+                "UTF-8",
+                "TEXT",
+                _quote(query),
+            )
+        except imaplib.IMAP4.error:
+            # Fall back for servers that do not advertise CHARSET support.
+            return connection.uid("search", None, "TEXT", _quote(query))
 
     def fetch_message(
         self,

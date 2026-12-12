@@ -219,6 +219,37 @@ def test_list_messages_empty(monkeypatch) -> None:
     assert client.list_messages("INBOX") == []
 
 
+def test_search_uses_text_and_spans_folders(monkeypatch) -> None:
+    monkeypatch.setattr(imap_module.imaplib, "IMAP4_SSL", FakeIMAP)
+    client = ImapClient(ACCOUNT)
+    client.login()
+
+    summaries = client.search("welcome")
+
+    assert [summary.uid for summary in summaries] == ["3", "2", "1"]
+    assert all(summary.mailbox == "INBOX" for summary in summaries)
+
+    search_calls = [
+        call
+        for call in FakeIMAP.instances[0].calls
+        if call[:2] == ("uid", "search") and "TEXT" in call
+    ]
+    assert len(search_calls) >= 1
+    assert "welcome" in str(search_calls[0])
+
+
+def test_search_ignores_blank_queries(monkeypatch) -> None:
+    monkeypatch.setattr(imap_module.imaplib, "IMAP4_SSL", FakeIMAP)
+    client = ImapClient(ACCOUNT)
+    client.login()
+
+    assert client.search("   ") == []
+    assert not any(
+        call[:2] == ("uid", "search")
+        for call in FakeIMAP.instances[0].calls
+    )
+
+
 def test_fetch_message_marks_seen(monkeypatch) -> None:
     monkeypatch.setattr(imap_module.imaplib, "IMAP4_SSL", FakeIMAP)
     client = ImapClient(ACCOUNT)

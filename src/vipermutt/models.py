@@ -143,6 +143,7 @@ class MessageSummary:
     date: datetime | None = None
     flags: frozenset[str] = frozenset()
     size: int = 0
+    mailbox: str = ""
 
     @property
     def unread(self) -> bool:

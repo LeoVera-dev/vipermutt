@@ -21,7 +21,12 @@ and send over SMTP, and never leave the keyboard.
 
 ## Features
 
-- **Vim-style keys** - `j`/`k`, `g`/`G`, `:` commands, and a quiet, focused UI.
+- **Vim-style keys** - `j`/`k`, `g`/`G`, Ctrl-W pane switching, `:` commands,
+  and a quiet, focused UI.
+- **Search all mail** - `/text` or `:grep text` searches subjects, headers and
+  bodies across every folder, with `n`/`N` to jump between matches.
+- **Vim compose buffer** - write mail in one buffer with normal/insert modes,
+  motions, `dd`, `yy`/`p`, and undo/redo.
 - **Real IMAP folders** - browse INBOX, Sent, Drafts, Trash, labels, and more.
 - **Read and send** - multipart messages, attachments, Cc, and Bcc.
 - **HTML fallback** - HTML-only mail is converted to readable text.
@@ -113,17 +118,50 @@ The default command is `run`, so `vipermutt` and `vipermutt run` are the same.
 
 ### Keys
 
+Main window:
+
 | Key | Action |
 | --- | --- |
-| `j` / `k` | Move down / up |
-| `g` / `G` | First / last message |
-| `o` or `Enter` | Open the selected message |
+| `j` / `k` | Move down / up in the focused pane |
+| `g` / `G` | First / last item |
+| `Ctrl-d` / `Ctrl-u` | Half page down / up |
+| `Ctrl-f` / `Ctrl-b` | Page down / up |
+| `Ctrl-e` / `Ctrl-y` | Scroll one line down / up in the reader |
+| `Ctrl-w h` | Focus folders |
+| `Ctrl-w j` | Focus reader |
+| `Ctrl-w k/l/i` | Focus message list |
+| `Ctrl-w w` | Cycle panes |
+| `Tab` / `Shift-Tab` | Cycle panes |
+| `o` or `Enter` | Open the selected message (or folder) |
+| `/text` | Search every folder |
+| `n` / `N` | Next / previous search match |
 | `c` | Compose |
 | `r` | Refresh folders and messages |
 | `d` | Delete (with confirmation) |
 | `:` | Focus the command line |
 | `Esc` | Return to the message list |
 | `q` | Quit |
+
+Compose buffer:
+
+| Key | Action |
+| --- | --- |
+| `Esc` | Leave insert mode (press it again to cancel) |
+| `i` / `a` / `I` / `A` | Insert here / after / line start / line end |
+| `o` / `O` | Open a new line below / above |
+| `h j k l` | Move left / down / up / right |
+| `w` / `b` / `e` | Word forward / backward / end |
+| `0` / `^` / `$` | Line start / first text / line end |
+| `gg` / `G` | Top / bottom |
+| `x` / `X` | Delete character right / left |
+| `dd` / `dw` | Delete line / word |
+| `D` / `C` | Delete to line end / and insert |
+| `s` | Delete character and insert |
+| `yy` / `p` / `P` | Yank line / paste below / above |
+| `u` / `Ctrl-r` | Undo / redo |
+| `~` | Toggle case |
+| `Ctrl-S` | Send |
+| `Ctrl-G` | Cancel |
 
 ### Commands
 
@@ -132,6 +170,8 @@ The default command is `run`, so `vipermutt` and `vipermutt run` are the same.
 | `:compose` | Compose a new message |
 | `:folder <name>` | Switch folder (partial names work) |
 | `:folders` | List folders and unread counts |
+| `:grep <text>` | Search all folders (also `:search` and `/text`) |
+| `:next` / `:prev` | Next / previous search match |
 | `:open <n>` | Open the nth message |
 | `:delete` | Delete the selected message |
 | `:move <folder>` | Move the selected message |
@@ -185,16 +225,18 @@ src/vipermutt/
     parsing.py         RFC 822 / MIME header and body parsing
     demo.py            in-memory clients used by `vipermutt demo`
   ui/
-    app.py             main Textual screen and commands
+    app.py             main Textual screen, commands and search
+    editor.py          vim-flavoured compose buffer
     screens.py         compose and confirmation dialogs
-tests/                 unit tests and a Textual UI smoke test
+tests/                 unit tests and Textual UI smoke tests
 ```
 
 ## Limitations
 
 - Single account, no OAuth (app passwords only).
 - HTML mail is converted to text rather than rendered.
-- No threading or search yet.
+- Search asks the IMAP server to scan each folder, so large accounts can take a
+  few seconds; results are capped per folder.
 - Deleting uses IMAP `\Deleted` + `EXPUNGE` immediately.
 
 ## License
